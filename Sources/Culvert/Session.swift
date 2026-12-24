@@ -1,8 +1,8 @@
 import CryptoKit
 import Foundation
 
-/// The keys and counters of one completed handshake.
-final class Session {
+/// The keys and counters of one completed handshake. Only the keys may be used on several threads.
+final class Session: @unchecked Sendable {
     static let maxCounter = UInt64.max - (1 << 13)
 
     let localIndex: UInt32
@@ -31,28 +31,20 @@ final class Session {
         self.createdAt = createdAt
     }
 
-    /// Encrypts a packet, or a keepalive if it is empty.
-    func seal(_ packet: Data, maxSize: Int) throws -> Data {
-        // Padding hides the exact size, but must not make the packet too large for the network.
-        let paddedCount = max(packet.count, min((packet.count + 15) & ~15, maxSize))
-        var plaintext = packet
-        plaintext.append(Data(count: paddedCount - packet.count))
-        let box = try ChaChaPoly.seal(plaintext, using: sendKey, nonce: Primitives.nonce(sendCounter))
-
-        var message = Data(capacity: Message.dataHeaderSize + paddedCount + Message.tagSize)
-        message.append(littleEndian: Message.data)
-        message.append(littleEndian: remoteIndex)
-        message.append(littleEndian: sendCounter)
-        message.append(box.ciphertext)
-        message.append(box.tag)
-        sendCounter += 1
-        return message
+    /// Encrypts packets, or keepalives if they are empty. The caller makes sure that enough counters are left.
+    func seal(_ packets: [Data], maxSize: Int) -> [Data] {
+        let firstCounter = sendCounter
+        sendCounter += UInt64(packets.count)
+        let numberedPackets = zip(firstCounter..., packets).map { (counter: $0, packet: $1) }
+        return numberedPackets.concurrentMap { [sendKey, remoteIndex] in
+            try? Self.seal($0.packet, counter: $0.counter, key: sendKey, remoteIndex: remoteIndex, maxSize: maxSize)
+        }.compactMap { $0 }
     }
 
-    /// Decrypts a message, refusing one that was already received.
-    func open(_ message: Data) throws -> Data {
+    /// Decrypts a message that may still turn out to be a repeated one, see `accept`. Safe to call on any thread.
+    func open(_ message: Data) throws -> (counter: UInt64, packet: Data) {
         let counter: UInt64 = message.littleEndian(at: 8)
-        guard counter < Self.maxCounter, replayWindow.canAccept(counter) else {
+        guard counter < Self.maxCounter else {
             throw ProtocolError.invalidMessage
         }
         let box = try ChaChaPoly.SealedBox(
@@ -60,10 +52,38 @@ final class Session {
             ciphertext: message.dropFirst(Message.dataHeaderSize).dropLast(Message.tagSize),
             tag: message.suffix(Message.tagSize)
         )
-        let packet = try ChaChaPoly.open(box, using: receiveKey)
-        // Only now is the counter known to be genuine.
+        return (counter, try ChaChaPoly.open(box, using: receiveKey))
+    }
+
+    /// Returns whether a counter is new. Only call this after decryption proved that it is genuine.
+    func accept(_ counter: UInt64) -> Bool {
+        guard replayWindow.canAccept(counter) else {
+            return false
+        }
         replayWindow.accept(counter)
-        return packet
+        return true
+    }
+
+    private static func seal(
+        _ packet: Data,
+        counter: UInt64,
+        key: SymmetricKey,
+        remoteIndex: UInt32,
+        maxSize: Int
+    ) throws -> Data {
+        // Padding hides the exact size, but must not make the packet too large for the network.
+        let paddedCount = max(packet.count, min((packet.count + 15) & ~15, maxSize))
+        var plaintext = packet
+        plaintext.append(Data(count: paddedCount - packet.count))
+        let box = try ChaChaPoly.seal(plaintext, using: key, nonce: Primitives.nonce(counter))
+
+        var message = Data(capacity: Message.dataHeaderSize + paddedCount + Message.tagSize)
+        message.append(littleEndian: Message.data)
+        message.append(littleEndian: remoteIndex)
+        message.append(littleEndian: counter)
+        message.append(box.ciphertext)
+        message.append(box.tag)
+        return message
     }
 }
 

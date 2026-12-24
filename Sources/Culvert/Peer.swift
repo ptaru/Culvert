@@ -77,7 +77,7 @@ final class Peer {
     func connect(now: ContinuousClock.Instant) -> Output {
         var output = Output()
         if usableSession(now: now) != nil {
-            send(Data(), now: now, to: &output)
+            seal([Data()], now: now, to: &output)
         } else {
             startHandshake(now: now, to: &output)
         }
@@ -87,16 +87,15 @@ final class Peer {
     /// Encrypts IP packets. They wait for the handshake if there is no session.
     func send(_ packets: [Data], now: ContinuousClock.Instant) -> Output {
         var output = Output()
-        for packet in packets where isAllowed(packet) {
-            guard usableSession(now: now) != nil else {
-                queuedPackets.append(packet)
-                if queuedPackets.count > Constants.maxQueuedPackets {
-                    queuedPackets.removeFirst()
-                }
-                requestHandshake(now: now, to: &output)
-                continue
-            }
-            send(packet, now: now, to: &output)
+        let packets = packets.filter(isAllowed)
+        guard !packets.isEmpty else {
+            return output
+        }
+        if usableSession(now: now) != nil {
+            seal(packets, now: now, to: &output)
+        } else {
+            queuedPackets = (queuedPackets + packets).suffix(Constants.maxQueuedPackets)
+            requestHandshake(now: now, to: &output)
         }
         return output
     }
@@ -104,10 +103,17 @@ final class Peer {
     /// Handles messages from the server. Invalid ones are ignored, as anyone can send them.
     func receive(_ datagrams: [Data], now: ContinuousClock.Instant) -> Output {
         var output = Output()
+        // Data messages that follow each other are decrypted together.
+        var dataMessages: [Data] = []
         for datagram in datagrams where datagram.count >= 4 {
-            switch datagram.littleEndian(at: 0, as: UInt32.self) {
-            case Message.data:
-                try? receiveData(datagram, now: now, to: &output)
+            let type: UInt32 = datagram.littleEndian(at: 0)
+            if type == Message.data {
+                dataMessages.append(datagram)
+                continue
+            }
+            receiveData(dataMessages, now: now, to: &output)
+            dataMessages = []
+            switch type {
             case Message.response:
                 try? receiveResponse(datagram, now: now, to: &output)
             case Message.initiation:
@@ -121,10 +127,30 @@ final class Peer {
                 break
             }
         }
+        receiveData(dataMessages, now: now, to: &output)
         return output
     }
 
-    /// Runs everything that is due. Call it about once per second.
+    /// When `tick` has something to do, unless anything is sent or received before.
+    func nextDeadline(now: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+        var deadlines = [current, previous, next].compactMap { $0.map { $0.createdAt + Constants.rejectAfterTime } }
+        if let retryAt {
+            deadlines.append(retryAt)
+        }
+        if let unansweredSince {
+            deadlines.append(unansweredSince + Constants.keepaliveTimeout + Constants.rekeyTimeout)
+        }
+        if let unacknowledgedSince {
+            deadlines.append(unacknowledgedSince + Constants.keepaliveTimeout)
+        }
+        // Without a session there is nothing to keep alive while a handshake is running.
+        if let persistentKeepalive, usableSession(now: now) != nil || retryAt == nil {
+            deadlines.append(lastTrafficAt.map { $0 + persistentKeepalive } ?? now)
+        }
+        return deadlines.min()
+    }
+
+    /// Runs everything that is due. Call it at `nextDeadline`. Calling it more often does no harm.
     func tick(now: ContinuousClock.Instant) -> Output {
         var output = Output()
         for session in [current, previous, next] {
@@ -147,7 +173,7 @@ final class Peer {
         if needsAcknowledgement || isIdle {
             unacknowledgedSince = nil
             if usableSession(now: now) != nil {
-                send(Data(), now: now, to: &output)
+                seal([Data()], now: now, to: &output)
             } else {
                 requestHandshake(now: now, to: &output)
             }
@@ -172,14 +198,15 @@ private extension Peer {
         return current
     }
 
-    func send(_ packet: Data, now: ContinuousClock.Instant, to output: inout Output) {
-        guard let session = usableSession(now: now),
-              let message = try? session.seal(packet, maxSize: maxPacketSize) else {
+    func seal(_ packets: [Data], now: ContinuousClock.Instant, to output: inout Output) {
+        guard let session = usableSession(now: now) else {
             return
         }
-        emit(message, now: now, to: &output)
+        for message in session.seal(packets, maxSize: maxPacketSize) {
+            emit(message, now: now, to: &output)
+        }
         unacknowledgedSince = nil
-        if !packet.isEmpty, unansweredSince == nil {
+        if unansweredSince == nil, packets.contains(where: { !$0.isEmpty }) {
             unansweredSince = now
         }
         // Only the side that started the session renews it, or both would at the same time.
@@ -198,7 +225,7 @@ private extension Peer {
     func sendQueuedPackets(now: ContinuousClock.Instant, to output: inout Output) {
         let packets = queuedPackets
         queuedPackets = []
-        packets.forEach { send($0, now: now, to: &output) }
+        seal(packets, now: now, to: &output)
     }
 
     /// Starts a handshake unless one is running, and not sooner than allowed.
@@ -249,7 +276,7 @@ private extension Peer {
         output.events.append(.handshakeCompleted)
         if queuedPackets.isEmpty {
             // The server may not use the session before it has received something in it.
-            send(Data(), now: now, to: &output)
+            seal([Data()], now: now, to: &output)
         } else {
             sendQueuedPackets(now: now, to: &output)
         }
@@ -272,18 +299,33 @@ private extension Peer {
         emit(response.message, now: now, to: &output)
     }
 
-    func receiveData(_ message: Data, now: ContinuousClock.Instant, to output: inout Output) throws {
-        guard message.count >= Message.dataHeaderSize + Message.tagSize else {
-            return
+    func receiveData(_ messages: [Data], now: ContinuousClock.Instant, to output: inout Output) {
+        let sessions = [current, previous, next].compactMap { $0 }.filter {
+            now - $0.createdAt < Constants.rejectAfterTime
         }
-        let index: UInt32 = message.littleEndian(at: 4)
-        guard let session = [current, previous, next].compactMap({ $0 }).first(where: { $0.localIndex == index }),
-              now - session.createdAt < Constants.rejectAfterTime else {
-            return
+        let opened = messages.concurrentMap { message -> (session: Session, counter: UInt64, packet: Data)? in
+            guard message.count >= Message.dataHeaderSize + Message.tagSize else {
+                return nil
+            }
+            let index: UInt32 = message.littleEndian(at: 4)
+            guard let session = sessions.first(where: { $0.localIndex == index }),
+                  let (counter, packet) = try? session.open(message) else {
+                return nil
+            }
+            return (session, counter, packet)
         }
-        let plaintext = try session.open(message)
-        didReceive(message, now: now)
+        for case (let message, let (session, counter, packet)?) in zip(messages, opened) where session.accept(counter) {
+            didReceive(message, now: now)
+            receivePacket(packet, in: session, now: now, to: &output)
+        }
+    }
 
+    func receivePacket(
+        _ plaintext: Data,
+        in session: Session,
+        now: ContinuousClock.Instant,
+        to output: inout Output
+    ) {
         if session === next {
             previous = current
             current = session

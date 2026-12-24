@@ -55,6 +55,12 @@ public final class Tunnel: @unchecked Sendable {
     /// Lets other work run during a long download, and bounds the size of a batch.
     private static let maxDatagramsPerRead = 256
 
+    private enum Constants {
+        static let minNewSocketDelay: Duration = .seconds(1)
+        static let maxNewSocketDelay: Duration = .seconds(30)
+        static let maxTimerLeeway: Duration = .seconds(2)
+    }
+
     private let queue = DispatchQueue(label: "Culvert.Tunnel", qos: .userInitiated)
     private let peer: Peer
     private let host: String
@@ -67,7 +73,11 @@ public final class Tunnel: @unchecked Sendable {
     private var readSource: DispatchSourceRead?
     private var timer: DispatchSourceTimer?
     private var pathMonitor: NWPathMonitor?
-    private var needsNewSocket = false
+    /// When to try a new socket, as the current one failed or there is none.
+    private var newSocketAt: ContinuousClock.Instant?
+    private var newSocketDelay = Constants.minNewSocketDelay
+    /// When the timer fires next.
+    private var timerDeadline: ContinuousClock.Instant?
     private var lastError: String?
 
     /// - Parameters:
@@ -100,7 +110,6 @@ public final class Tunnel: @unchecked Sendable {
                 return
             }
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
             timer.setEventHandler { [weak self] in
                 self?.tick()
             }
@@ -124,6 +133,7 @@ public final class Tunnel: @unchecked Sendable {
             queue.async { [self] in
                 timer?.cancel()
                 timer = nil
+                timerDeadline = nil
                 pathMonitor?.cancel()
                 pathMonitor = nil
                 closeSocket()
@@ -132,7 +142,7 @@ public final class Tunnel: @unchecked Sendable {
         }
     }
 
-    /// Continues with a new socket, e.g. after the device woke up.
+    /// Continues with a new socket. Call it after the device woke up, as timers stand still during sleep.
     public func resume() {
         queue.async { [self] in
             if timer != nil {
@@ -164,12 +174,14 @@ public final class Tunnel: @unchecked Sendable {
 
 private extension Tunnel {
     func reconnect() {
+        newSocketDelay = Constants.minNewSocketDelay
         openSocket()
         process(peer.connect(now: .now))
     }
 
     func tick() {
-        if needsNewSocket || descriptor == nil {
+        timerDeadline = nil
+        if let newSocketAt, newSocketAt <= .now {
             openSocket()
             if descriptor != nil {
                 // Tell the server the new address, or it keeps sending to the old one.
@@ -177,6 +189,35 @@ private extension Tunnel {
             }
         }
         process(peer.tick(now: .now))
+    }
+
+    /// Sets the timer to the next time something is due, so that nothing runs while the tunnel is idle.
+    func updateTimer() {
+        let now = ContinuousClock.now
+        guard let timer, let deadline = [peer.nextDeadline(now: now), newSocketAt].compactMap({ $0 }).min() else {
+            return
+        }
+        // Traffic keeps moving the deadline back. Setting the timer again only once it fired is cheaper.
+        // If it is long overdue, the device slept, which delays timers.
+        if let timerDeadline, timerDeadline <= deadline, now - timerDeadline < Constants.maxTimerLeeway * 2 {
+            return
+        }
+        timerDeadline = max(deadline, now)
+        let delay = max(deadline - now, .zero)
+        // The leeway lets the system wake up once for several timers.
+        timer.schedule(
+            deadline: .now() + delay.timeInterval,
+            leeway: .milliseconds(Int(min(delay / 10, Constants.maxTimerLeeway).timeInterval * 1000))
+        )
+    }
+
+    func scheduleNewSocket() {
+        guard newSocketAt == nil else {
+            return
+        }
+        newSocketAt = .now + newSocketDelay
+        newSocketDelay = min(newSocketDelay * 2, Constants.maxNewSocketDelay)
+        updateTimer()
     }
 
     func process(_ output: Peer.Output) {
@@ -197,6 +238,7 @@ private extension Tunnel {
                 output.packets.map { NSNumber(value: $0.ipVersion == 6 ? AF_INET6 : AF_INET) }
             )
         }
+        updateTimer()
     }
 
     func sendDatagram(_ datagram: Data) {
@@ -222,8 +264,13 @@ private extension Tunnel {
             }
             datagrams.append(Data(bytes: buffer.baseAddress!, count: count))
         }
-        if !datagrams.isEmpty {
+        if datagrams.count == Self.maxDatagramsPerRead, datagrams.allSatisfy(\.isEmpty) {
+            // This is how a socket behaves that the system broke, and it would go on forever.
+            closeSocket()
+            scheduleNewSocket()
+        } else if datagrams.contains(where: { !$0.isEmpty }) {
             lastError = nil
+            newSocketDelay = Constants.minNewSocketDelay
             process(peer.receive(datagrams, now: .now))
         }
     }
@@ -237,7 +284,7 @@ private extension Tunnel {
             // The server's port is closed, or something claims so. The handshake timer tries again.
             break
         default:
-            needsNewSocket = true
+            scheduleNewSocket()
         }
         logError("Network error: \(String(cString: strerror(code))).")
     }
@@ -252,7 +299,7 @@ private extension Tunnel {
 
     func openSocket() {
         closeSocket()
-        needsNewSocket = false
+        newSocketAt = nil
 
         // Not a DNS lookup: this maps the address on IPv6-only networks.
         var hints = addrinfo()
@@ -261,6 +308,7 @@ private extension Tunnel {
         let result = getaddrinfo(host, String(port), &hints, &addresses)
         guard result == 0, let address = addresses?.pointee else {
             logError("The server address cannot be used: \(String(cString: gai_strerror(result))).")
+            scheduleNewSocket()
             return
         }
         defer {
@@ -270,6 +318,7 @@ private extension Tunnel {
         let descriptor = socket(address.ai_family, SOCK_DGRAM, 0)
         guard descriptor >= 0 else {
             handleSocketError(errno)
+            scheduleNewSocket()
             return
         }
         // The system breaks sockets when the network changes. Without this, sending on one ends the process.
@@ -284,6 +333,7 @@ private extension Tunnel {
         guard fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0,
               Darwin.connect(descriptor, address.ai_addr, address.ai_addrlen) == 0 else {
             handleSocketError(errno)
+            scheduleNewSocket()
             close(descriptor)
             return
         }
@@ -305,5 +355,11 @@ private extension Tunnel {
         readSource?.cancel()
         readSource = nil
         descriptor = nil
+    }
+}
+
+private extension Duration {
+    var timeInterval: TimeInterval {
+        TimeInterval(components.seconds) + TimeInterval(components.attoseconds) / 1e18
     }
 }

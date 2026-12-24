@@ -206,6 +206,57 @@ final class PeerTests: XCTestCase {
         }
     }
 
+    /// Runs both ends only at the times they ask for.
+    func testWakesOnlyWhenNeeded() throws {
+        try makePeers(server: { $0.persistentKeepalive = nil })
+        deliver(fromClient: client.connect(now: now))
+        let end = now + .seconds(3600)
+        var wakeUps = 0
+        while let deadline = [client, server].compactMap({ $0.nextDeadline(now: now) }).min(), deadline < end {
+            XCTAssertGreaterThan(deadline, now)
+            now = max(now, deadline)
+            tick()
+            wakeUps += 1
+        }
+        // A keepalive every 25 seconds, and a few times per session to renew it and to forget the old one.
+        XCTAssertLessThan(wakeUps, 3600 / 25 + 3600 / 120 * 5)
+        deliver(fromClient: client.send([packet(size: 100)], now: now))
+        XCTAssertEqual(received.server.count, 1)
+    }
+
+    func testUnreachableServerDoesNotCauseConstantWakeUps() throws {
+        for keepalive in [nil, Duration.seconds(1), .seconds(25)] {
+            try makePeers(client: { $0.persistentKeepalive = keepalive })
+            let start = now
+            _ = client.connect(now: now)
+            _ = client.send([packet(size: 100)], now: now)
+            var handshakes = 0
+            while let deadline = client.nextDeadline(now: now), deadline < start + .seconds(600) {
+                XCTAssertGreaterThan(deadline, now)
+                now = deadline
+                handshakes += client.tick(now: now).datagrams.count
+            }
+            XCTAssertTrue((100...120).contains(handshakes), "\(handshakes)")
+        }
+    }
+
+    func testLargeBatchesKeepTheirOrder() {
+        deliver(fromClient: client.connect(now: now))
+        let packets = (0..<1000).map { packet(size: 100 + $0) }
+        let output = client.send(packets, now: now)
+        XCTAssertEqual(output.datagrams.count, packets.count)
+        // Damaged and repeated messages in between must not affect the others.
+        var datagrams = output.datagrams
+        datagrams[500][30] ^= 1
+        datagrams.insert(datagrams[10], at: 11)
+        datagrams.append(datagrams[20])
+
+        let received = server.receive(datagrams, now: now).packets
+
+        XCTAssertEqual(received, packets.enumerated().filter { $0.offset != 500 }.map(\.element))
+        XCTAssertTrue(server.receive(output.datagrams, now: now).packets == [packets[500]])
+    }
+
     // MARK: Helpers
 
     private func makePeers(
